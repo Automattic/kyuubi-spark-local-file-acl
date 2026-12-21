@@ -14,6 +14,10 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.UUID;
+import org.apache.http.HttpEntity;
+import org.apache.http.entity.ContentType;
+import org.apache.http.entity.mime.MultipartEntityBuilder;
+import org.apache.http.util.EntityUtils;
 import org.apache.kyuubi.config.KyuubiConf;
 import org.apache.kyuubi.server.KyuubiRestFrontendService;
 import org.apache.kyuubi.server.KyuubiServer;
@@ -25,11 +29,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Boots a real Kyuubi 1.11.1 server (Java port of Kyuubi's {@code WithKyuubiServer} test trait)
- * with this advisor installed and verifies rejection before engine launch / spark-submit. No Spark
- * distribution is required: rejections happen before the process builder runs, and the authorized
- * batch proves advisor pass-through by being accepted (its async spark-submit then fails on the
- * missing SPARK_HOME, which is not an ACL error).
+ * Boots a real Kyuubi server (Java port of Kyuubi's {@code WithKyuubiServer} test trait) with this
+ * advisor installed and verifies rejection before engine launch / spark-submit. No Spark
+ * distribution is required. Authorized batches reach the process builder even without SPARK_HOME.
  */
 class KyuubiServerITSpec {
 
@@ -80,6 +82,7 @@ class KyuubiServerITSpec {
     conf.set("kyuubi.frontend.protocols", "THRIFT_BINARY,REST");
     conf.set("kyuubi.frontend.thrift.binary.bind.port", "0");
     conf.set("kyuubi.frontend.rest.bind.port", "0");
+    conf.set("kyuubi.batch.resource.upload.enabled", "true");
     conf.set("kyuubi.session.conf.advisor", SparkLocalFileAclAdvisor.class.getName());
     // NOT restrict.list: AbstractSession eagerly validates the full batch conf (including the
     // reserved keys Kyuubi itself injects), so restricting them fails every REST batch. The
@@ -174,7 +177,46 @@ class KyuubiServerITSpec {
 
   @Test
   void authorizedBatchPassesTheAdvisor() throws Exception {
-    HttpResponse<String> response = postBatch(allowedFile.toString());
+    assertAdvisorPassed(postBatch(allowedFile.toString()));
+  }
+
+  @Test
+  void multipartBatchExemptsItsOwnStagedFile() throws Exception {
+    // Only the extra resource enters the advisor's configuration. Upload a file outside the ACL.
+    String batchId = UUID.randomUUID().toString();
+    String batchRequest =
+        """
+        {
+          "batchType": "SPARK",
+          "resource": "%s",
+          "className": "org.example.Main",
+          "conf": {"kyuubi.batch.id": "%s"},
+          "extraResourcesMap": {"spark.files": "%s"},
+          "args": []
+        }
+        """
+            .formatted(fakeAppJar.getFileName(), batchId, secretFile.getFileName());
+    HttpEntity multipart =
+        MultipartEntityBuilder.create()
+            .addTextBody("batchRequest", batchRequest, ContentType.APPLICATION_JSON)
+            .addBinaryBody("resourceFile", fakeAppJar.toFile())
+            .addBinaryBody(secretFile.getFileName().toString(), secretFile.toFile())
+            .build();
+    Path uploadRoot = Path.of(System.getProperty(PluginSettings.UPLOAD_ROOT_PROP)).toRealPath();
+    try (AuditCapture audit = new AuditCapture()) {
+      assertAdvisorPassed(
+          postBatch(
+              multipart.getContentType().getValue(),
+              HttpRequest.BodyPublishers.ofByteArray(EntityUtils.toByteArray(multipart))));
+      String decision = audit.onlyMessage();
+      assertTrue(decision.contains("decision=ALLOW"), decision);
+      assertTrue(decision.contains("key=\"spark.files\""), decision);
+      assertTrue(decision.contains("reason=\"upload-exemption\""), decision);
+      assertTrue(decision.contains("principal=\"" + uploadRoot.resolve(batchId) + "\""), decision);
+    }
+  }
+
+  private static void assertAdvisorPassed(HttpResponse<String> response) {
     // The advisor must pass; without a Spark distribution Kyuubi then fails synchronously on
     // SPARK_HOME while assembling spark-submit, which is precisely the post-advisor stage.
     assertTrue(
@@ -199,10 +241,15 @@ class KyuubiServerITSpec {
         }
         """
             .formatted(fakeAppJar, sparkFilesValue);
+    return postBatch("application/json", HttpRequest.BodyPublishers.ofString(body));
+  }
+
+  private static HttpResponse<String> postBatch(String contentType, HttpRequest.BodyPublisher body)
+      throws Exception {
     HttpRequest request =
         HttpRequest.newBuilder(URI.create(restUrlBase + "/api/v1/batches"))
-            .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .header("Content-Type", contentType)
+            .POST(body)
             .build();
     return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
   }
