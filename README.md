@@ -9,7 +9,7 @@ plugin authorizes every server-local input file against a YAML ACL (by username 
 before Kyuubi launches `spark-submit`. Remote URIs (`hdfs:`, `s3a:`, `http:`, ...) are outside its
 scope and remain subject to their storage system's authorization.
 
-Built and tested against Kyuubi 1.11.1 on JDK 17 and 21.
+Built and tested against Kyuubi 1.13.0 (Scala 2.12, Hadoop 3.4.3) on JDK 17 and 21.
 
 ## Policed configuration keys
 
@@ -23,6 +23,15 @@ forms. Defaults:
 | `spark.yarn.jars`, `spark.yarn.dist.files`, `spark.yarn.dist.pyFiles`, `spark.yarn.dist.jars`, `spark.yarn.dist.archives` | list |
 | `spark.submit.pyFiles` | list |
 | `spark.kerberos.keytab`, `spark.yarn.keytab`, `spark.kubernetes.kerberos.krb5.path` | scalar |
+| `spark.yarn.archive` | scalar |
+| `spark.kubernetes.driver.podTemplateFile`, `spark.kubernetes.executor.podTemplateFile` | scalar |
+| `spark.kubernetes.authenticate.driver.clientCertFile`, `spark.kubernetes.authenticate.driver.clientKeyFile`, `spark.kubernetes.authenticate.driver.caCertFile` | scalar |
+
+**Upgrading to 2.2.0** — the six keys in the last three rows and their unqualified aliases now
+require ACL grants for local files. Before upgrading, check submissions that use these keys and
+grant access to the intended files. Remove redundant entries for these keys from
+`kyuubi.local.file.acl.extra.keys`. A previous `:list` declaration will conflict with the new
+scalar default and prevent startup. The ACL schema remains at version 2.
 
 `spark.kubernetes.file.upload.path` is intentionally not policed (upload destination, not an input
 file). The effective set is `(defaults ∪ extra keys) − excluded keys`; see the escape hatches
@@ -252,14 +261,13 @@ Retention, file permissions, shipping, and durability of that file are operator 
 
 ### Why an exemption exists
 
-The REST batch API lets a client upload its jar with the submission. Kyuubi stages that file at
-`<upload-root>/<batch-id>/<filename>` **before** the advisor runs, then passes the staged
-server-local path in the session configuration. To the ACL that path is indistinguishable from
-`/etc/kyuubi/kyuubi.keytab` — it is just a local file on the Kyuubi server — so it would be denied:
-no administrator can write a rule for a path containing a batch UUID that does not exist yet.
-Batch uploads would stop working entirely.
+The REST batch API lets a client upload its main jar and extra files with the submission. Kyuubi
+stages them under `<upload-root>/<batch-id>/` **before** the advisor runs. It puts the staged paths
+of extra files into session configuration keys such as `spark.files`. The main jar is passed
+separately and is invisible to the advisor.
 
-So a file the batch itself uploaded is authorized without consulting the ACL.
+The ACL cannot grant access to the upload root. To allow uploaded extra files, the advisor
+authorizes files staged by the current batch without consulting the ACL.
 
 ### Why it is scoped to a single batch
 
@@ -303,7 +311,7 @@ cross-batch upload (`reason="cross-batch-upload"` in the audit log).
 `KyuubiServerITSpec.interactiveSessionCannotForgeReservedUploadKeys` runs exactly this attack
 against a real server.
 
-### Do not use the restrict list for these keys on Kyuubi 1.11.x
+### Do not use the restrict list for these keys
 
 `kyuubi.session.conf.restrict.list` is the intuitive choice — it makes Kyuubi *reject* a session
 that sets a listed key, rather than quietly dropping it — and it **breaks every batch submission**.
@@ -327,8 +335,9 @@ val normalizedConf: Map[String, String] = sessionManager.validateAndNormalizeCon
 and that initializer runs during superclass construction, over the complete batch configuration,
 using the restrict-list-enforcing code path. Its result is discarded — the override wins — but its
 exception is not. The server therefore rejects its own injected keys and every batch submission
-fails, before the advisor is ever consulted. Verified against 1.11.1: with these keys in the
-restrict list, all REST batches fail; with them in the session ignore list, they pass.
+fails before the advisor is ever consulted. On Kyuubi 1.13.0,
+`KyuubiServerITSpec.multipartBatchExemptsItsOwnStagedFile` verifies that the session ignore list
+preserves the exemption for a real multipart upload.
 
 Also keep them **out** of `kyuubi.batch.conf.ignore.list`. That list is the one `validateBatchConf`
 consults, so it would strip the keys from legitimate batch configuration, leaving the advisor
@@ -342,21 +351,20 @@ mirror image of the restrict-list failure.
 | `kyuubi.session.conf.restrict.list` | Session rejected | **All batches fail** (server's own keys) |
 | `kyuubi.batch.conf.ignore.list` | Unaffected | **All uploads denied** (exemption never applies) |
 
-## Optional Kyuubi 1.12+ global hardening
+## Kyuubi 1.13.0 global directory checks
 
-Kyuubi 1.12 adds `kyuubi.server.spark.file.config.list`
-([KYUUBI #7415](https://github.com/apache/kyuubi/issues/7415)), extending the server's built-in
-local-directory validation. Use it as defense in depth; it also covers the batch main `resource`,
-which is invisible to `SessionConfAdvisor` (keep `kyuubi.session.local.dir.allow.list` configured
-for that resource on all versions):
+Configure the server's global directory allow list as defense in depth. It covers the batch main
+`resource` and `kyuubi.session.engine.spark.main.resource` as well as Spark file settings.
+An empty list disables these server-side directory checks.
 
 ```properties
 kyuubi.session.local.dir.allow.list=/opt/kyuubi/resources
-kyuubi.server.spark.file.config.list=files,jars,archives,yarn.jars,yarn.dist.files,yarn.dist.pyFiles,submit.pyFiles,yarn.dist.jars,yarn.dist.archives,kerberos.keytab,yarn.keytab,kubernetes.kerberos.krb5.path
 ```
 
-The global directory list is an upper bound: every path allowed by the YAML policy should be
-beneath one of its roots. The plugin remains independently correct without it.
+Kyuubi 1.13.0 already checks all the plugin's default keys and their unqualified aliases against
+these roots. Use `kyuubi.server.spark.file.config.list` for additional Spark file keys. Include
+every directory needed by the YAML policy and the main resources in the global allow list.
+Kyuubi also allows its upload directory. The plugin enforces per-batch isolation for policed keys.
 
 ## Security limitations
 
@@ -366,7 +374,7 @@ beneath one of its roots. The plugin remains independently correct without it.
 - Multipart upload filename normalization and containment are Kyuubi server behavior, not
   controlled by this plugin; only the staged canonical path is authorized.
 - Rejection relies on Kyuubi aborting session construction when `getConfOverlay` throws (implicit
-  behavior, verified on 1.11.1). Re-verify exception propagation, `convertConfigKey` equivalence,
+  behavior, verified on 1.13.0). Re-verify exception propagation, `convertConfigKey` equivalence,
   and the reserved-key injection behavior on every Kyuubi upgrade. Batch v2 and recovered batches
   construct sessions asynchronously, so a rejection can surface as a batch failure rather than an
   immediate REST error.
@@ -375,7 +383,7 @@ beneath one of its roots. The plugin remains independently correct without it.
 
 ```bash
 mvn test              # unit tests
-mvn verify            # + integration tests (embedded Kyuubi 1.11.1 server, no Spark needed),
+mvn verify            # + integration tests (embedded Kyuubi 1.13.0 server, no Spark needed),
                       #   Spotless format check, SpotBugs analysis, Enforcer rules
 mvn package           # shaded plugin jar in target/
 mvn spotless:apply    # reformat sources (google-java-format); run before committing
@@ -387,7 +395,8 @@ with justified exclusions in `spotbugs-exclude.xml`; Enforcer requires Maven 3.8
 
 Integration tests port Kyuubi's `WithKyuubiServer` bootstrap to JUnit: an embedded ZooKeeper plus
 a real KyuubiServer with this advisor installed, exercising THRIFT interactive rejection, REST
-batch rejection, the forged-exemption defense, and advisor pass-through for authorized batches.
+batch rejection, the forged-exemption defense, multipart upload exemption, and advisor pass-through
+for authorized batches.
 
 ## License
 

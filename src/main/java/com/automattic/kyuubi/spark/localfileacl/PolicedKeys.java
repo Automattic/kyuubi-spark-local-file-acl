@@ -22,6 +22,7 @@ public final class PolicedKeys {
     defaults.put("spark.jars", Cardinality.LIST);
     defaults.put("spark.archives", Cardinality.LIST);
     defaults.put("spark.yarn.jars", Cardinality.LIST);
+    defaults.put("spark.yarn.archive", Cardinality.SCALAR);
     defaults.put("spark.yarn.dist.files", Cardinality.LIST);
     defaults.put("spark.yarn.dist.pyFiles", Cardinality.LIST);
     defaults.put("spark.submit.pyFiles", Cardinality.LIST);
@@ -30,6 +31,11 @@ public final class PolicedKeys {
     defaults.put("spark.kerberos.keytab", Cardinality.SCALAR);
     defaults.put("spark.yarn.keytab", Cardinality.SCALAR);
     defaults.put("spark.kubernetes.kerberos.krb5.path", Cardinality.SCALAR);
+    defaults.put("spark.kubernetes.driver.podTemplateFile", Cardinality.SCALAR);
+    defaults.put("spark.kubernetes.executor.podTemplateFile", Cardinality.SCALAR);
+    defaults.put("spark.kubernetes.authenticate.driver.clientCertFile", Cardinality.SCALAR);
+    defaults.put("spark.kubernetes.authenticate.driver.clientKeyFile", Cardinality.SCALAR);
+    defaults.put("spark.kubernetes.authenticate.driver.caCertFile", Cardinality.SCALAR);
     return Collections.unmodifiableMap(defaults);
   }
 

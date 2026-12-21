@@ -11,6 +11,8 @@ import org.apache.kyuubi.KyuubiException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AuthorizationSpec {
 
@@ -151,6 +153,27 @@ class AuthorizationSpec {
         KyuubiException.class,
         () ->
             engine(groups()).validate("alice", Map.of("spark.yarn.keytab", adminFile.toString())));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "yarn.archive",
+        "kubernetes.driver.podTemplateFile",
+        "kubernetes.executor.podTemplateFile",
+        "kubernetes.authenticate.driver.clientCertFile",
+        "kubernetes.authenticate.driver.clientKeyFile",
+        "kubernetes.authenticate.driver.caCertFile"
+      })
+  void validatesScalarResourceAndAlias(String alias) throws Exception {
+    LocalFileAclEngine engine = engine(groups());
+    Path singleFile = Files.writeString(root.resolve("alice/app,v2.conf"), "x");
+    for (String key : Set.of("spark." + alias, alias)) {
+      engine.validate("alice", Map.of(key, singleFile.toString()));
+      engine.validate("alice", Map.of(key, "hdfs://nn/resources/app.conf"));
+      assertThrows(
+          KyuubiException.class, () -> engine.validate("alice", Map.of(key, adminFile.toString())));
+    }
   }
 
   @Test
